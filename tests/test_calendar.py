@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from custom_components.cez_distribuce.calendar import (
     CezCurrentSignalCalendar,
     CezOutageCalendar,
+    fill_missing_days,
 )
 
 
@@ -157,11 +158,64 @@ async def test_current_signal_calendar_event_at_interval_end_is_the_next_one(mon
     assert cal.event.start == dt.datetime(2026, 12, 4, 6, 55, tzinfo=PRAGUE)
 
 
-async def test_current_signal_calendar_event_is_none_after_the_last_interval(monkeypatch):
+async def test_current_signal_calendar_event_after_the_last_interval_is_next_weeks_estimate(monkeypatch):
     signals = [{"datum": "04.12.2026", "nazevSignalu": "NT", "casy": "00:00 - 05:56"}]
     cal, _ = _signal_calendar(signals, dt.datetime(2026, 12, 4, 6, 0, tzinfo=PRAGUE), monkeypatch)
 
+    ev = cal.event
+    assert ev.start == dt.datetime(2026, 12, 11, 0, 0, tzinfo=PRAGUE)
+    assert ev.summary == "Signál NT (odhad)"
+
+
+async def test_current_signal_calendar_event_is_none_without_any_schedule(monkeypatch):
+    cal, _ = _signal_calendar([], dt.datetime(2026, 12, 4, 6, 0, tzinfo=PRAGUE), monkeypatch)
+
     assert cal.event is None
+
+
+# Friday and Saturday are known; the schedule was not downloaded since.
+STALE_SIGNALS = [
+    {"datum": "04.12.2026", "nazevSignalu": "NT", "casy": "00:00 - 05:56; 06:55 - 08:31"},
+    {"datum": "05.12.2026", "nazevSignalu": "NT", "casy": "00:00 - 05:56; 06:55 - 09:56"},
+]
+
+
+def test_fill_missing_days_uses_the_last_known_same_weekday():
+    filled = fill_missing_days(STALE_SIGNALS, dt.date(2026, 12, 4), dt.date(2026, 12, 12))
+
+    by_day = {s["datum"]: s for s in filled}
+    assert by_day["11.12.2026"]["casy"] == STALE_SIGNALS[0]["casy"]  # Friday from Friday
+    assert by_day["12.12.2026"]["casy"] == STALE_SIGNALS[1]["casy"]  # Saturday from Saturday
+    assert by_day["11.12.2026"]["odhad"] and by_day["12.12.2026"]["odhad"]
+    # Downloaded days stay as they are, a weekday never seen stays empty
+    assert "odhad" not in by_day["04.12.2026"]
+    assert "07.12.2026" not in by_day
+    assert len(filled) == 4
+
+
+def test_fill_missing_days_without_any_schedule_adds_nothing():
+    assert fill_missing_days([], dt.date(2026, 12, 4), dt.date(2026, 12, 12)) == []
+
+
+async def test_current_signal_calendar_runs_on_an_estimate_when_schedule_ran_out(monkeypatch):
+    # Friday a week after the last downloaded day
+    cal, hass = _signal_calendar(STALE_SIGNALS, dt.datetime(2026, 12, 11, 7, 0, tzinfo=PRAGUE), monkeypatch)
+
+    ev = cal.event
+    assert ev.start == dt.datetime(2026, 12, 11, 6, 55, tzinfo=PRAGUE)
+    assert ev.end == dt.datetime(2026, 12, 11, 8, 31, tzinfo=PRAGUE)
+    assert ev.summary == "Signál NT (odhad)"
+
+    events = await cal.async_get_events(
+        hass, dt.datetime(2026, 12, 11, 0, 0, tzinfo=PRAGUE), dt.datetime(2026, 12, 11, 23, 59, tzinfo=PRAGUE))
+    assert [(e.start.hour, e.end.hour, e.summary) for e in events] == [
+        (0, 5, "Signál NT (odhad)"), (6, 8, "Signál NT (odhad)")]
+
+
+async def test_current_signal_calendar_does_not_mark_downloaded_days(monkeypatch):
+    cal, _ = _signal_calendar(STALE_SIGNALS, dt.datetime(2026, 12, 4, 7, 0, tzinfo=PRAGUE), monkeypatch)
+
+    assert cal.event.summary == "Signál NT"
 
 
 async def test_outage_calendar_parses_and_handles_midnight_cross():

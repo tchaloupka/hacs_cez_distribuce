@@ -41,6 +41,47 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
     async_add_entities(entities)
 
 
+def fill_missing_days(signals: List[Dict[str, Any]], first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
+    """Fill days without a schedule from the last known day of the same weekday.
+
+    The portal hands out the schedule only about a week ahead. When it cannot
+    be downloaded for longer (internet or portal down), the calendar would end
+    with the last downloaded day and anything driven by it would stay off. The
+    HDO schedule repeats weekly, so the same weekday is a good estimate. Filled
+    entries carry ``odhad`` (estimate) so they can be told apart.
+    """
+    by_day: Dict[dt.date, List[Dict[str, Any]]] = {}
+    for s in signals:
+        try:
+            by_day.setdefault(dt.datetime.strptime(s.get("datum") or "", "%d.%m.%Y").date(), []).append(s)
+        except ValueError:
+            continue
+    if not by_day:
+        return signals
+    filled = list(signals)
+    day = first
+    last = min(last, first + dt.timedelta(days=400))  # a calendar view never asks for more
+    while day <= last:
+        if day not in by_day:
+            source = max((d for d in by_day if d.weekday() == day.weekday()), default=None)
+            if source:
+                filled += [{**s, "datum": day.strftime("%d.%m.%Y"), "odhad": True} for s in by_day[source]]
+        day += dt.timedelta(days=1)
+    return filled
+
+
+def _signal_name(s: Dict[str, Any]) -> str:
+    name = (
+            s.get("nazevSignalu")
+            or s.get("nazev")
+            or s.get("signal")
+            or s.get("name")
+            or s.get("oznaceni")
+            or "HDO signál"
+    )
+    return f"{name} (odhad)" if s.get("odhad") else name
+
+
 class CezOutageCalendar(CoordinatorEntity, CalendarEntity):
     def __init__(self, hub: CezHub, ean: Optional[str]) -> None:
         super().__init__(hub.outages_coordinator)
@@ -142,6 +183,7 @@ class CezCurrentSignalCalendar(CoordinatorEntity, CalendarEntity):
         if not signals:
             return None
         now = dt_util.now()
+        signals = fill_missing_days(signals, now.date() - dt.timedelta(days=1), now.date() + dt.timedelta(days=7))
         # Without an active interval the next upcoming one is returned, as
         # CalendarEntity expects. Home Assistant uses it to schedule the state
         # change at its start; otherwise the state turns "on" only with the
@@ -157,14 +199,7 @@ class CezCurrentSignalCalendar(CoordinatorEntity, CalendarEntity):
             except Exception:
                 continue
             casy = s.get("casy", "")
-            name = (
-                    s.get("nazevSignalu")
-                    or s.get("nazev")
-                    or s.get("signal")
-                    or s.get("name")
-                    or s.get("oznaceni")
-                    or "HDO signál"
-            )
+            name = _signal_name(s)
             for part in [p.strip() for p in casy.split(";") if p.strip()]:
                 try:
                     start_s, end_s = [x.strip() for x in part.replace("–", "-").split("-")]
@@ -207,6 +242,7 @@ class CezCurrentSignalCalendar(CoordinatorEntity, CalendarEntity):
             return []
         tz_ref = start_date.tzinfo or dt.timezone.utc
         ha_tz = dt_util.get_time_zone(getattr(hass.config, "time_zone", None)) or tz_ref
+        signals = fill_missing_days(signals, start_date.date() - dt.timedelta(days=1), end_date.date())
 
         # Build intervals grouped by signal name
         by_name: Dict[str, List[Tuple[dt.datetime, dt.datetime]]] = {}
@@ -219,14 +255,7 @@ class CezCurrentSignalCalendar(CoordinatorEntity, CalendarEntity):
             except Exception:
                 continue
             casy = s.get("casy", "")
-            name = (
-                    s.get("nazevSignalu")
-                    or s.get("nazev")
-                    or s.get("signal")
-                    or s.get("name")
-                    or s.get("oznaceni")
-                    or "HDO signál"
-            )
+            name = _signal_name(s)
             for part in [p.strip() for p in casy.split(";") if p.strip()]:
                 try:
                     start_s, end_s = [x.strip() for x in part.replace("–", "-").split("-")]
