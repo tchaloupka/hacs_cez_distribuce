@@ -374,3 +374,53 @@ async def test_schedule_timestamp_set_by_startup_load_even_if_first_refresh_fail
     state = _schedule_state(hass)
     assert state.state not in ("unknown", "unavailable")
     assert state.attributes["signals"] == SIGNALS_PAYLOAD["signals"]
+
+
+# ---------------------------------------------------------------------------
+# Start without the portal: the last good state is kept on disk
+# ---------------------------------------------------------------------------
+
+async def test_setup_starts_from_saved_state_when_portal_is_down(
+    hass: HomeAssistant, enable_custom_integrations, mock_client, freezer, caplog
+):
+    """A restart without internet must not take the HDO calendar down."""
+    entry = await _add_loaded_entry(hass)
+    downloaded = _schedule_state(hass).state
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    freezer.tick(3600)
+    for method in ("login", "common_header", "get_supply_points", "get_supply_point_detail",
+                   "get_readings", "get_signals", "get_outages"):
+        getattr(mock_client, method).side_effect = ConnectionError("no route to host")
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert "starting from the last saved state" in caplog.text
+    hub: CezHub = hass.data[DOMAIN][entry.entry_id]
+    assert hub.ean == "8591824000000011"
+    state = _schedule_state(hass)
+    assert state.attributes["signals"] == SIGNALS_PAYLOAD["signals"]
+    # The schedule is as old as its download, not as the restart
+    assert state.state == downloaded
+
+
+async def test_saved_state_follows_the_last_downloaded_schedule(
+    hass: HomeAssistant, enable_custom_integrations, mock_client
+):
+    """The state saved for the next start is the latest schedule, not the one from startup."""
+    entry = await _add_loaded_entry(hass)
+    hub: CezHub = hass.data[DOMAIN][entry.entry_id]
+    newer = {"signals": [{"datum": "02.01.2025", "casy": "00:00 - 06:00", "nazevSignalu": "NT"}]}
+    mock_client.get_signals.return_value = newer
+    await hub.signals_coordinator.async_refresh()
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    mock_client.login.side_effect = ConnectionError("no route to host")
+    mock_client.get_signals.side_effect = ConnectionError("no route to host")
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert _schedule_state(hass).attributes["signals"] == newer["signals"]

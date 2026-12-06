@@ -14,6 +14,7 @@ Key entities:
 The implementation avoids direct network I/O in the event loop by delegating
 blocking work to the executor thread pool.
 """
+import dataclasses
 import datetime as dt
 import logging
 from dataclasses import dataclass
@@ -25,8 +26,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.discovery import async_load_platform
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import slugify
 
 from .const import (
     DOMAIN,
@@ -98,7 +101,14 @@ class CezHub:
         except Exception:
             return None
 
-    async def _login_and_load_static(self) -> None:
+    @property
+    def _store(self) -> Store:
+        # Last good state on disk, so the integration (and with it the HDO
+        # calendar) starts even when the portal or the internet is down.
+        return Store(self.hass, 1, f"{DOMAIN}.cache_{slugify(self._username)}")
+
+    async def _login_and_load_static(self) -> bool:
+        """Load all supply points. Returns False when they came from the saved state."""
         def _blocking_login_and_load():
             self._client.login(self._username, self._password)
             header = self._client.common_header()
@@ -128,10 +138,28 @@ class CezHub:
                 outages = self._client.get_outages(ean=sp_detail["ean"]) or []
                 self.points.append(CezData(header, sp, sp_detail, readings, signals, outages))
 
-        await self.hass.async_add_executor_job(_blocking_login_and_load)
+        try:
+            await self.hass.async_add_executor_job(_blocking_login_and_load)
+        except Exception as e:
+            cached = await self._store.async_load()
+            if not cached or not cached.get("points"):
+                raise
+            _LOGGER.warning("Portal unavailable (%s: %s), starting from the last saved state",
+                            type(e).__name__, e)
+            self.points = [CezData(**p) for p in cached["points"]]
+            self.signals_updated = {ean: dt.datetime.fromisoformat(ts)
+                                    for ean, ts in (cached.get("signals_updated") or {}).items()}
+            return False
+        return True
+
+    async def _save_state(self) -> None:
+        await self._store.async_save({
+            "points": [dataclasses.asdict(p) for p in self.points],
+            "signals_updated": {ean: ts.isoformat() for ean, ts in self.signals_updated.items()},
+        })
 
     async def async_setup(self) -> None:
-        await self._login_and_load_static()
+        loaded_from_portal = await self._login_and_load_static()
 
         # Import historical statistics for initially loaded readings
         for p in self.points:
@@ -139,7 +167,10 @@ class CezHub:
             if ean and p.readings:
                 async_import_readings_statistics(self.hass, ean, p.readings)
             if ean and (p.signals or {}).get("signals"):
-                self.signals_updated[ean] = dt.datetime.now(dt.timezone.utc)
+                # A schedule from the saved state keeps the time of its download
+                self.signals_updated.setdefault(ean, dt.datetime.now(dt.timezone.utc))
+        if loaded_from_portal:
+            await self._save_state()
 
         async def _update_signals() -> Dict[str, Any]:
             def _blocking():
@@ -164,7 +195,11 @@ class CezHub:
                         if ean:
                             result[ean] = p.signals
                 return result
-            return await self.hass.async_add_executor_job(_blocking)
+            downloaded = dict(self.signals_updated)
+            result = await self.hass.async_add_executor_job(_blocking)
+            if self.signals_updated != downloaded:
+                await self._save_state()
+            return result
 
         async def _update_outages() -> Dict[str, List[Dict[str, Any]]]:
             def _blocking():
