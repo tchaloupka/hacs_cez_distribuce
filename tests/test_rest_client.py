@@ -473,3 +473,25 @@ def test_relogin_after_non_json_answer_is_logged_without_body(mocked_client, req
     message = records[0].getMessage()
     assert "200" in message and "text/html" in message
     assert "execution" not in message   # no response body
+
+
+def test_relogin_resets_the_anonymous_session_too(mocked_client, requests_mock):
+    """A second login must not reuse the anonymous session of the first one.
+
+    Seen on the live portal: the anonymous token endpoint returns JSON only to
+    a session without cookies. With the cookies of the previous login it
+    answers with an HTML page (with or without X-Request-Token), so every
+    login after the first one on the same client failed.
+    """
+    b = mocked_client._base_url
+    mocked_client.login("user", "pass")
+    mocked_client._anonymous_session.headers["X-Request-Token"] = "stale"
+    mocked_client._anonymous_session.cookies.set("JSESSIONID", "stale", domain="dip.cezdistribuce.cz")
+    anon_token = requests_mock.get(f"{b}/anonymous/rest-auth-api?path=/token/get", json="anon-token-new")
+
+    mocked_client.login()
+
+    sent = anon_token.last_request.headers
+    assert "X-Request-Token" not in sent
+    assert "stale" not in (sent.get("Cookie") or "")
+    assert mocked_client._anonymous_session.headers["X-Request-Token"] == "anon-token-new"

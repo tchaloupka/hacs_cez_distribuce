@@ -67,8 +67,12 @@ class AbstractCezRestClient:
                 self._password = password
             # Čisté přihlášení jako po restartu: cookies prošlé session by CAS
             # mohly přesměrovat mimo formulář s polem 'execution'.
-            self._session.cookies.clear()
-            self._session.headers.pop('X-Request-Token', None)
+            # The anonymous session as well: its token endpoint answers with HTML
+            # instead of JSON to a session that already carries cookies, so a
+            # second login on the same client would fail.
+            for session in (self._session, self._anonymous_session):
+                session.cookies.clear()
+                session.headers.pop('X-Request-Token', None)
             response = self._session.get(self._login_url)
             # Parsuje HTML a hledá skryté pole execution
             response = self._session.post(self._login_url, data={
